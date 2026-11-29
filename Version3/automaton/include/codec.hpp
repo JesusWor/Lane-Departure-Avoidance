@@ -13,6 +13,8 @@ inline Perception parse_perception(const std::string& s) {
     p.frame_id = j.value("frame_id", int64_t{-1});
     const std::string req = j.value("request", "NONE");
     p.request = req == "LEFT" ? Request::LEFT : req == "RIGHT" ? Request::RIGHT : Request::NONE;
+    p.objects_valid = j.value("objects_valid", true);       // ausente = compatible con puentes viejos
+    p.objects_age_s = j.value("objects_age_s", -1.0);
     if (j.contains("ego")) {
         p.ego_speed = j["ego"].value("speed", 0.0);
         p.ego_speed_valid = j["ego"].value("speed_valid", false);
@@ -33,6 +35,7 @@ inline Perception parse_perception(const std::string& s) {
         ob.y = o.value("y_m", 0.0);
         ob.vx_rel = o.value("vx_rel_mps", 0.0);
         ob.length = o.value("length_m", 4.5);
+        ob.width = o.value("width_m", 1.9);
         ob.valid = o.value("valid", true);
         ob.confidence = o.value("conf", 1.0);
         ob.source = o.value("source", "");

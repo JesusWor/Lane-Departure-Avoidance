@@ -16,9 +16,18 @@ python run_clips.py ../../../mexican_streets_camera_set_20261110/mexican_streets
 python run_clips.py ../../../mexican_streets_camera_set_20261110/mexican_streets_camera_set_20261110/c09_poor --mode classic --show --yolop-dir YOLOPv2 --request LEFT --request-at 20
 python run_clips.py ../../../mexican_streets_camera_set_20261110/mexican_streets_camera_set_20261110 --all --mode classic --stride 2 --save-video out --csv out
 
-python run_clips.py ../../../mexican_streets_camera_set_20261112/c01_good --mode classic --show
+python run_clips.py ../../../mexican_streets_camera_set_20261112/c01_good --mode classic --no-spawn
 python run_clips.py ../../../mexican_streets_camera_set_20261112/c09_poor --mode classic --show --yolop-dir YOLOPv2 --request LEFT --request-at 20
 python run_clips.py ../../../mexican_streets_camera_set_20261112 --all --mode classic --stride 2 --save-video out --csv out
+
+python run_clips.py ../../../mexican_streets_camera_set_20261112/c01_good --mode yolop --show --draw-lanes
+python run_clips.py ../../../mexican_streets_camera_set_20261112/c01_good --mode yolop --yaw-source gnss --show --draw-lanes
+
+Objetos reales del carro Fantastico (lista de tracks LiDAR del bag, en vez de la camara) para validar el cambio de carril:
+python fantastico_objects.py inspect   <recording>/bag_light/<split>.mcap      # 1) verifica topics y campos
+python fantastico_objects.py check-vel <recording>/bag_light/<split>.mcap      # 2) velocidad absoluta/relativa, marco
+python run_clips.py <recording>/bag_light --objects bag --request LEFT --request-at 10 --lc-confirm 3 --mode yolop --show
+(agrega --compare-objects para medir el error de la camara contra los tracks LiDAR)
 """
 import argparse
 import configparser
@@ -37,6 +46,8 @@ import numpy as np
 
 from clip_vision import (LaneTracker, StateDebouncer, classic_lane_mask, filter_boxes, hood_mask,
                          lean_side, lean_text, steer_text)
+from fantastico_objects import BagTracks, FeedConfig, match_objects, stamp_ns
+from lane_model import LaneEstimator, lane_polylines
 from link import Link, make_msg
 from perception import CameraModel, SimpleTracker, boxes_to_positions, lane_from_mask
 
@@ -185,6 +196,76 @@ def speed_at(ts, vs, t):
     return float(vs[i]) if abs(ts[i] - t) < 2.0 else None
 
 
+def yaw_rate_from_course(ts, heading, win_s=0.6):
+    """Velocidad de giro (rad/s, antihoraria +) a partir del rumbo (rad, antihorario +): desenrolla, suaviza ~win_s y deriva."""
+    ts, h = np.asarray(ts, float), np.unwrap(np.asarray(heading, float))
+    if len(ts) < 5:
+        return ts, np.zeros_like(ts)
+    dt = max(float(np.median(np.diff(ts))), 1e-3)
+    k = max(1, int(round(win_s / dt)))
+    hs = np.convolve(np.pad(h, (k // 2, k - 1 - k // 2), mode="edge"), np.ones(k) / k, mode="valid")
+    return ts, np.gradient(hs, ts)
+
+
+def preload_yaw_rate(mcap_path, t_base_ns, sign=1.0, min_speed=2.0):
+    """Giro del auto a partir del RUMBO SOBRE EL SUELO del EKF/GNSS (/sbg/ekf_nav, el mismo topico de la velocidad).
+    Supone velocity.x = Este, velocity.y = Norte (o velocity_e / velocity_n); si en tu bolsa es al reves, usa --yaw-sign -1.
+    Devuelve (t, omega) o (None, None) si no hay datos."""
+    ts, hs = [], []
+    f, rd = open_reader(mcap_path)
+    try:
+        for _, ch, msg, dec in rd.iter_decoded_messages(topics=[EKF_TOPIC]):
+            try:
+                vel = getattr(dec, "velocity", None)
+                if vel is not None and hasattr(vel, "x"):
+                    ve, vn = vel.x, vel.y
+                elif hasattr(dec, "velocity_n"):
+                    ve, vn = dec.velocity_e, dec.velocity_n
+                else:
+                    continue
+                if math.hypot(ve, vn) < min_speed:
+                    continue
+                ts.append((msg.log_time - t_base_ns) * 1e-9); hs.append(math.atan2(vn, ve))
+            except Exception:
+                continue
+    finally:
+        f.close()
+    if len(ts) < 10:
+        return None, None
+    t, w = yaw_rate_from_course(ts, hs)
+    return t, sign * w
+
+
+YAW_SPDG_TOPIC = "/spdg/yaw_rate"
+
+
+def preload_spdg_yaw(mcap_path, t_base_ns, sign=1.0):
+    """Giro del auto de /spdg/yaw_rate (std_msgs/Float64 en GRADOS/s, + = izquierda; verificado contra /lio/odometry). Devuelve (t, rad/s)."""
+    ts, ws = [], []
+    f, rd = open_reader(mcap_path)
+    try:
+        for _, ch, msg, dec in rd.iter_decoded_messages(topics=[YAW_SPDG_TOPIC]):
+            try:
+                w = float(dec.data)
+                if abs(w) < 60.0:                       # el CAN trae picos espurios (visto: -22.9); un auto no gira a >60 grados/s
+                    ts.append((msg.log_time - t_base_ns) * 1e-9); ws.append(math.radians(w) * sign)
+            except Exception:
+                continue
+    finally:
+        f.close()
+    if len(ts) < 10:
+        return None, None
+    return np.array(ts), np.array(ws)
+
+
+def yaw_at(ts, ws, t, max_gap=0.5):
+    if ts is None or len(ts) == 0:
+        return None
+    i = int(np.clip(np.searchsorted(ts, t), 1, len(ts) - 1))
+    j = i if abs(ts[i] - t) < abs(ts[i - 1] - t) else i - 1
+    return float(ws[j]) if abs(ts[j] - t) <= max_gap else None
+
+
 # -------------------------------------------------------------- automata ----
 def find_automaton(explicit):
     if explicit:
@@ -203,7 +284,12 @@ def spawn_automaton(a):
         sys.exit("No encontre lda_automaton. Compilalo (cmake -S automaton -B automaton/build && cmake --build automaton/build) "
                  "o pasa --automaton RUTA, o arrancalo tu aparte y usa --no-spawn.")
     cmd = [str(exe), "-v", "--hz", str(a.hz)]
-    for flag, val in (("--kl", a.kl), ("--kh", a.kh), ("--ff", a.ff), ("--min-dist", a.min_dist), ("--min-ttc", a.min_ttc)):
+    for flag, val in (("--kl", a.kl), ("--kh", a.kh), ("--ff", a.ff), ("--min-dist", a.min_dist), ("--min-ttc", a.min_ttc),
+                      ("--headway", a.headway), ("--lc-confirm", a.lc_confirm), ("--max-obj-age-ms", a.max_obj_age_ms),
+                      ("--recover-ey", a.recover_ey), ("--lane-margin", a.lane_margin),
+                      ("--max-heading-deg", a.max_heading_deg), ("--side-front", a.side_front), ("--side-rear", a.side_rear),
+                      ("--lc-duration", a.lc_duration), ("--steer-margin", a.steer_margin), ("--max-lat-accel", a.max_lat_accel),
+                      ("--min-lc-speed", a.min_lc_speed), ("--oncoming-speed", a.oncoming_speed)):
         if val is not None:
             cmd += [flag, str(val)]
     if a.assist_only:
@@ -273,15 +359,28 @@ def run_clip(clip_dir, a, link, perceive, label=None):
     conf = next((clip_dir / "intrinsics").glob("*.conf"), None)
     intr = load_intrinsics(conf) if conf else None
     prep, cam = build_preprocess(intr, a.cam_height)
-    tracker = SimpleTracker()
+    tracker = SimpleTracker(memory_s=a.cam_memory_s)
+    feed = None
+    if a.objects == "bag":
+        feed = BagTracks(mcap_path, FeedConfig(topic=a.tracks_topic, ego_center_x=a.ego_center_x, twist_frame=a.twist_frame,
+                                               vel_mode=a.vel_mode, min_hits=a.min_hits))
+        if len(feed) == 0:
+            sys.exit(f"[{clip_dir.name}] no hay mensajes en {a.tracks_topic} dentro de {mcap_path.name}.\n"
+                     f"Corre: python fantastico_objects.py inspect {mcap_path}   y pasa el topic correcto con --tracks-topic.")
+    cmp_pairs = []
     hood = None if a.no_hood_mask else hood_mask(INFER_H, INFER_W)
     ltrack = LaneTracker(hood, smooth=a.smooth, gate=not a.no_gate, road_check=not a.no_road_check,
                          shape_filter=(a.mode == "classic" and not a.no_clean), min_area=1 if a.no_clean else 25)
+    estimator = None
+    if a.lane_model == "curved":
+        estimator = LaneEstimator(hood, use_lead=not a.no_lead, use_road=not a.no_road_shape, hold_s=a.hold_s,
+                                  road_center_fallback=a.road_center_fallback,
+                                  shape_filter=(a.mode == "classic" and not a.no_clean), min_area=1 if a.no_clean else 25)
     deb = StateDebouncer(a.state_min_frames)
     use = not a.no_color
     if a.lane_fallback == "on":
         from lane_obs import boundary_polylines, lane_observations    # opcional (fusion de una linea en el C++)
-    elif a.draw_lanes:
+    elif a.draw_lanes and estimator is None:
         from lane_obs import boundary_polylines
 
     print("\n" + "=" * 100)
@@ -291,17 +390,37 @@ def run_clip(clip_dir, a, link, perceive, label=None):
     print(f"filtros: cofre={'NO' if a.no_hood_mask else 'si'} | limpieza={'NO' if a.no_clean else 'si'} | "
           f"asfalto={'NO' if a.no_road_check else 'si'} | gating={'NO' if a.no_gate else 'si'} | "
           f"suavizado={a.smooth} | anti-parpadeo={a.state_min_frames} cuadros | respaldo 1 linea={a.lane_fallback}")
+    if estimator is not None:
+        print(f"carril: modelo CURVO (parabola en el piso + Kalman) | fuentes: marcas"
+              f"{'' if a.no_lead else ' + autos de adelante'}{'' if a.no_road_shape else ' + forma de la calle'} | "
+              f"hold={a.hold_s} s | giro del auto: {a.yaw_source}")
+    else:
+        print("carril: modelo LEGACY (recta + suavizado EMA)")
     print("=" * 100)
 
     t_base = first_log_time(mcap_path)
     sp_t, sp_v, sp_src = preload_speed(mcap_path, t_base)
-    if a.mode == "classic":
-        print(col("[aviso] modo classic: no detecta vehiculos, asi que 'carril objetivo vacio' => TRUE no es confiable. "
-                  "Usa --mode yolop para evaluar el cambio de carril.", "yellow", use))
+    if feed is not None:
+        print(f"objetos: {len(feed)} mensajes de {a.tracks_topic} (frame {feed.frame_id or '?'}) | twist={a.twist_frame}, "
+              f"velocidad={a.vel_mode}, ego-center-x={a.ego_center_x} m")
+    elif a.mode == "classic":
+        print(col("[aviso] modo classic: no detecta vehiculos y no hay lista de objetos; se envia objects_valid=false, asi que "
+                  "cualquier cambio de carril pedido dara FALSE. Usa --objects bag o --mode yolop para evaluarlo.", "yellow", use))
     print(f"velocidad: fuente {sp_src} ({len(sp_t)} muestras)")
+    yw_t = yw_w = None
+    if estimator is not None and a.yaw_source in ("gnss", "spdg"):
+        yw_t, yw_w = (preload_yaw_rate(mcap_path, t_base, a.yaw_sign) if a.yaw_source == "gnss"
+                      else preload_spdg_yaw(mcap_path, t_base, a.yaw_sign))
+        if yw_t is None:
+            print(col("[aviso] no hay rumbo GNSS utilizable: sin giro del auto (los rastros de autos valen poco en curvas cerradas)", "yellow", use))
+        else:
+            tot = float(np.sum(0.5 * (yw_w[1:] + yw_w[:-1]) * np.diff(yw_t)))
+            print(f"giro del auto ({a.yaw_source}): {len(yw_t)} muestras | giro total del clip {math.degrees(tot):+.0f}° (+ = izquierda)")
+    yaw_pairs, ev_prev = [], "NONE"
+    prof = {}
 
     writer, rows = None, []
-    stats = dict(frames=0, lane_valid=0, lc_asked=0, lc_true=0, timeouts=0)
+    stats = dict(frames=0, lane_valid=0, lc_asked=0, lc_true=0, timeouts=0, obj_invalid=0)
     time_in = {"LANE_KEEPING": 0.0, "CORRECTING": 0.0, "DEGRADED": 0.0}
     lean_n, abs_ey = {}, []
     lat_ms, inf_ms = [], []
@@ -330,18 +449,34 @@ def run_clip(clip_dir, a, link, perceive, label=None):
 
             t0 = time.perf_counter()
             mask, boxes = perceive(frame, cam)
+            t_perc = time.perf_counter()
             boxes = filter_boxes(boxes, hood)
-            # limpieza (cofre, formas, asfalto) -> solo lo que esta sobre las 2 fronteras del carril propio -> carril -> suavizado
-            mask, lane_py = ltrack.update(frame, mask, cam)               # dos lineas (comportamiento original)
+            objs_cam = tracker.update(boxes_to_positions(boxes, cam, a.cam_x, a.cam_y, a.obj_len), t)
+            v = speed_at(sp_t, sp_v, t)
+            objs, obj_ok, obj_age = objs_cam, (False if (a.mode == "classic" and feed is None) else None), None
+            if feed is not None:      # lista de objetos del carro, sincronizada por header.stamp (no por hora de llegada)
+                objs, obj_ok, obj_age = feed.at(stamp_ns(dec.header, msg.log_time), v)
+                if a.compare_objects and obj_ok:
+                    cmp_pairs.extend(match_objects(objs_cam, objs))
+            stats["obj_invalid"] += obj_ok is False
+            w_gnss = yaw_at(yw_t, yw_w, t)
+            if estimator is not None:
+                # curvas + extrapolacion + validacion triple (marcas / autos de adelante / calle) + Kalman + cambio de carril
+                mask, lane_py = estimator.update(frame, mask, objs, cam, t, v, w_gnss)
+            else:
+                # limpieza (cofre, formas, asfalto) -> solo lo que esta sobre las 2 fronteras del carril propio -> carril -> suavizado
+                mask, lane_py = ltrack.update(frame, mask, cam)               # dos lineas (comportamiento original)
+            if estimator is not None:
+                for k_, v_ in estimator.timing.items():
+                    prof[k_] = prof.get(k_, 0.0) + v_
+                prof["percepcion(red/umbral)"] = prof.get("percepcion(red/umbral)", 0.0) + (t_perc - t0) * 1e3
             obs = lane_observations(mask, cam) if a.lane_fallback == "on" else None
-            objs = tracker.update(boxes_to_positions(boxes, cam), t)
             t_inf = (time.perf_counter() - t0) * 1e3
 
-            v = speed_at(sp_t, sp_v, t)
             req = a.request if (a.request != "NONE" and t >= a.request_at) else "NONE"
             fid = sent                      # id unico por cuadro enviado (tambien si hubo timeout)
             sent += 1
-            link.publish(make_msg(fid, lane_py, objs, req, v, lane_obs=obs, t_s=t))
+            link.publish(make_msg(fid, lane_py, objs, req, v, lane_obs=obs, t_s=t, objects_valid=obj_ok, objects_age_s=obj_age))
             t1 = time.perf_counter()
             cmd = link.wait_cmd(fid, a.timeout)
             t_lat = (time.perf_counter() - t1) * 1e3
@@ -380,6 +515,12 @@ def run_clip(clip_dir, a, link, perceive, label=None):
             vtxt = f"{v * 3.6:.0f} km/h" if v is not None else "? km/h"
             detail = (f"{ltxt} | {stxt} | e_psi {math.degrees(lane['heading_error_rad']):+.1f}° | "
                       f"ancho {lane['lane_width_m']:.2f} m | {vtxt}") if lane["valid"] else f"{ltxt} | {vtxt}"
+            if estimator is not None and lane["valid"]:
+                kap = lane["curvature_1pm"]
+                detail += (f" | {'curva ' + ('izq' if kap > 0 else 'der') + f' R={1 / abs(kap):.0f} m' if abs(kap) > 0.002 else 'recta'}"
+                           f" | fuentes {lane.get('lane_source', '-')}")
+                if "M" in lane.get("lane_source", "") and w_gnss is not None and abs(kap) > 0.003 and v:
+                    yaw_pairs.append((w_gnss, v * kap))
 
             # ---- consola: SOLO cuando cambia el estado mostrado (o el resultado de un cambio de carril) ----
             if prev_shown is None:
@@ -394,6 +535,15 @@ def run_clip(clip_dir, a, link, perceive, label=None):
                 print(f"           {detail}")
                 if cmd["reason"]:
                     print(f"           motivo: {cmd['reason']}")
+            ev = lane.get("lane_event", "NONE") if estimator is not None else "NONE"
+            if ev != ev_prev:
+                if ev.startswith("MOVING"):
+                    print(f"[{t:6.1f} s] " + col(f"CARRIL: el auto se mueve hacia la {'IZQUIERDA' if ev.endswith('LEFT') else 'DERECHA'}", "cyan", use)
+                          + f"   (v lateral {estimator.info.get('vlat', 0):+.2f} m/s, e_y {e_y:+.2f} m)")
+                elif ev.startswith("CHANGED"):
+                    print(f"[{t:6.1f} s] " + col(f"CAMBIO DE CARRIL DETECTADO hacia la {'IZQUIERDA' if ev.endswith('LEFT') else 'DERECHA'}", "cyan", use)
+                          + f"   (carril {lane.get('lane_idx', 0):+d} respecto al inicial)")
+                ev_prev = ev
             if cmd["lane_change_asked"]:
                 key = (req, bool(cmd["lane_change_ok"]))
                 if key != lc_key:
@@ -410,9 +560,12 @@ def run_clip(clip_dir, a, link, perceive, label=None):
                 print(col("    " + json.dumps(cmd, ensure_ascii=False), "dim", use))
 
             rows.append(dict(clip=clip_dir.name, frame=fid, t_s=round(t, 2), speed_mps=v if v is not None else "",
-                             lane_valid=int(lane["valid"]), lane_source=src, gate=ltrack.how, e_y_m=round(e_y, 4), lean=lean or "",
+                             lane_valid=int(lane["valid"]), lane_source=src, gate=(lane.get("lane_source", "-") if estimator is not None else ltrack.how),
+                             curvature_1pm=round(lane["curvature_1pm"], 5), lane_event=lane.get("lane_event", ""),
+                             lane_idx=lane.get("lane_idx", 0), e_y_m=round(e_y, 4), lean=lean or "",
                              e_psi_deg=round(math.degrees(lane["heading_error_rad"]), 3),
                              lane_width_m=round(lane["lane_width_m"], 3), n_objects=len(objs),
+                             objects_ok="" if obj_ok is None else int(obj_ok),
                              request=req, state_raw=state_raw, state_shown=shown,
                              steer_deg=round(math.degrees(cmd["steer_rad"]), 3),
                              departing=int(cmd["departing"]), lc_asked=int(cmd["lane_change_asked"]),
@@ -426,9 +579,10 @@ def run_clip(clip_dir, a, link, perceive, label=None):
                         if lane["valid"] else "sin carril"
                     if cmd["lane_change_asked"]:
                         line3 = f"CAMBIO {req}: {'OK' if cmd['lane_change_ok'] else 'NO'}   " + line3
-                    hud = dict(state=shown, line2=ltxt, line3=line3, steer_rad=cmd["steer_rad"])
+                    hud = dict(state=shown, line2=ltxt, line3=line3.replace("°", " deg"), steer_rad=cmd["steer_rad"])   # cv2.putText no dibuja "°"
                     last_hud_t = t
-                polys = boundary_polylines(cam, src, lane) if a.draw_lanes else ()
+                polys = (lane_polylines(estimator, cam) if estimator is not None else
+                         boundary_polylines(cam, src, lane)) if a.draw_lanes else ()
                 vis = draw_overlay(frame, mask, boxes, hud, clip_dir.name, t, hood if a.show_hood else None, polys)
                 if a.save_video and writer is None:
                     Path(a.save_video).mkdir(parents=True, exist_ok=True)
@@ -468,6 +622,22 @@ def run_clip(clip_dir, a, link, perceive, label=None):
     nl = max(1, sum(lean_n.values()))
     print("  lado de carga: " + " | ".join(f"{k} {100.0 * v / nl:.0f}%" for k, v in sorted(lean_n.items()))
           + (f"   |e_y| medio {np.mean(abs_ey):.2f} m" if abs_ey else ""))
+    if prof and stats["frames"]:
+        print("  ms por cuadro, por etapa: " + " | ".join(f"{k} {v / stats['frames']:.0f}" for k, v in sorted(prof.items(), key=lambda kv: -kv[1])))
+    if yaw_pairs and len(yaw_pairs) >= 15:
+        c = float(np.corrcoef(*zip(*yaw_pairs))[0, 1])
+        print(f"  giro GNSS vs v*curvatura de las marcas: correlacion {c:+.2f}"
+              + ("" if c > 0.3 else col("   <-- signo dudoso: prueba --yaw-sign -1 (o --yaw-source none)", "yellow", use)))
+    if feed is not None or stats["obj_invalid"]:
+        print(f"  objetos: sin fuente valida en {stats['obj_invalid']} de {stats['frames']} cuadros (en esos, cambio de carril = FALSE)")
+    if cmp_pairs:
+        arr = np.array(cmp_pairs)
+        print(f"  camara vs LiDAR ({len(arr)} pares; error = camara - LiDAR; mediana / p90 del valor absoluto):")
+        for lo, hi in ((0, 20), (20, 40), (40, 200)):
+            sel = arr[(arr[:, 3] >= lo) & (arr[:, 3] < hi)]
+            if len(sel):
+                q = lambda col_: f"{np.median(np.abs(sel[:, col_])):.2f}/{np.percentile(np.abs(sel[:, col_]), 90):.2f}"
+                print(f"    x {lo:>3}-{hi:<3} m  n={len(sel):<5} dx {q(0)} m | dy {q(1)} m | dvx {q(2)} m/s")
     if stats["lc_asked"]:
         print(f"  cambio de carril: TRUE en {stats['lc_true']} de {stats['lc_asked']} cuadros con solicitud")
     print(f"  percepcion media {summ['infer_ms']:.0f} ms | automata max {summ['aut_ms_max']:.1f} ms")
@@ -483,6 +653,20 @@ def main():
     ap.add_argument("--yolop-dir", default=None, help="carpeta YOLOPv2 (por defecto Version3/YOLOPv2)")
     ap.add_argument("--weights", default=None, help="yolopv2.pt (por defecto <yolop-dir>/data/weights/yolopv2.pt)")
     ap.add_argument("--device", default="cuda")
+    for nm, hp in (("side-front", "m: la zona lateral llega hasta aqui delante de la defensa delantera (def. 1.5)"),
+                   ("side-rear", "m: ... y hasta aqui detras de la defensa trasera, punto ciego (def. 3.0)"),
+                   ("lc-duration", "s: duracion tipica del cambio de carril para la factibilidad (def. 4.0)"),
+                   ("steer-margin", "fraccion del volante maximo permitida en el cambio (def. 0.8)"),
+                   ("max-lat-accel", "m/s2: aceleracion lateral maxima, curva + maniobra (def. 3.0)"),
+                   ("min-lc-speed", "m/s: por debajo no se cambia de carril (def. 1.0)"),
+                   ("oncoming-speed", "m/s: velocidad absoluta del objeto menor que -esto = contraflujo (def. 1.0)")):
+        ap.add_argument("--" + nm, type=float, help="(automata) " + hp)
+    ap.add_argument("--cam-x", type=float, default=0.0, help="(--objects camera) m: la camara esta ADELANTE del centro del auto "
+                    "(= x de la camara en base_footprint - --ego-center-x; con tu bag ~ 1.639 - ego-center-x)")
+    ap.add_argument("--cam-y", type=float, default=0.0, help="(--objects camera) m: la camara esta a la IZQUIERDA del eje del auto")
+    ap.add_argument("--obj-len", type=float, default=4.5, help="(--objects camera) m: largo supuesto del auto detectado; la base del bbox es su TRASERA, se suma la mitad para llegar a su centro (0 = como antes)")
+    ap.add_argument("--cam-memory-s", type=float, default=4.0, help="(--objects camera) s que un auto confirmado sigue en la lista tras salir de la vista de la camara "
+                    "(al costado o bajo el cofre), extrapolado con su velocidad relativa; 0 = apagada")
     ap.add_argument("--cam-height", type=float, default=1.4, help="altura de la camara sobre el piso (m). AJUSTALA a tu montaje")
     # filtros de percepcion
     ap.add_argument("--no-hood-mask", action="store_true", help="NO ignorar el cofre del auto")
@@ -499,6 +683,18 @@ def main():
     ap.add_argument("--lean-deadband", type=float, default=0.10, help="m: dentro de este margen se dice 'centrado'")
     ap.add_argument("--print-every", type=int, default=0, help="ademas de los eventos, una linea cada N cuadros (0 = no)")
     ap.add_argument("--draw-lanes", action="store_true", help="dibujar las fronteras del carril usado (requiere cam-height calibrada)")
+    # modelo de carril (curvas + extrapolacion + autos de adelante)
+    ap.add_argument("--lane-model", choices=["curved", "legacy"], default="curved",
+                    help="curved = parabola en el piso + autos de adelante + calle + Kalman (curvas, cambio de carril); legacy = el anterior")
+    ap.add_argument("--no-lead", action="store_true", help="(curved) NO usar el rastro de los autos de adelante")
+    ap.add_argument("--no-road-shape", action="store_true", help="(curved) NO usar la forma de la calle (asfalto)")
+    ap.add_argument("--hold-s", type=float, default=0.8, help="(curved) s que se sigue prediciendo el carril sin medicion nueva")
+    ap.add_argument("--road-center-fallback", action="store_true",
+                    help="(curved) sin marcas ni autos y calle angosta, usar el centro de la calle como carril (poco confiable)")
+    ap.add_argument("--yaw-source", choices=["none", "gnss", "spdg"], default="none",
+                    help="(curved) de donde sale el giro del auto: none = se deduce de la curvatura de las marcas; gnss = rumbo del EKF; "
+                         "spdg = /spdg/yaw_rate del CAN (grados/s). Con giro, la curvatura sale sin sesgo (ver lane_model._curv_out)")
+    ap.add_argument("--yaw-sign", type=float, default=1.0, help="(--yaw-source gnss) +1 o -1 si el signo del giro sale al reves")
     # fusion opcional de una linea (decide el automata C++ nuevo; apagada = comportamiento original)
     ap.add_argument("--lane-fallback", choices=["on", "off"], default="off",
                     help="on = si falta una linea, el automata (C++ nuevo) crea una frontera virtual; off = original")
@@ -526,6 +722,21 @@ def main():
     ap.add_argument("--kl", type=float); ap.add_argument("--kh", type=float); ap.add_argument("--ff", type=float)
     ap.add_argument("--min-dist", type=float); ap.add_argument("--min-ttc", type=float)
     ap.add_argument("--assist-only", action="store_true")
+    ap.add_argument("--headway", type=float, help="s de distancia segura por velocidad del ego (por defecto 1.0 del automata)")
+    ap.add_argument("--lc-confirm", type=int, help="cuadros seguidos de TRUE para anunciar TRUE (por defecto 1 = sin confirmar)")
+    ap.add_argument("--max-obj-age-ms", type=float, help="edad maxima de la lista de objetos (por defecto 500 ms)")
+    ap.add_argument("--recover-ey", type=float, help="m: |e_y| bajo el cual CORRECTING vuelve a LANE_KEEPING (por defecto 0.15)")
+    ap.add_argument("--lane-margin", type=float, help="m: margen de seguridad de salida de carril (por defecto 0.30)")
+    ap.add_argument("--max-heading-deg", type=float, help="grados: |e_psi| mayor => carril implausible => DEGRADED (por defecto 20; 0 = desactivado)")
+    ap.add_argument("--objects", choices=["camera", "bag"], default="camera",
+                    help="camera: objetos de YOLOP+SimpleTracker | bag: tracks del carro en el mcap (ver fantastico_objects.py)")
+    ap.add_argument("--tracks-topic", default="/tracking/fastpoly_smart/tracks")
+    ap.add_argument("--ego-center-x", type=float, default=0.0,
+                    help="m: x del centro del auto en el marco de los tracks (base_footprint suele estar en el eje trasero); se resta a x")
+    ap.add_argument("--twist-frame", choices=["object", "ego"], default="object", help="marco del twist de los tracks (check-vel lo decide)")
+    ap.add_argument("--vel-mode", choices=["absolute", "relative"], default="absolute", help="velocidad de los tracks (check-vel lo decide)")
+    ap.add_argument("--min-hits", type=int, default=3, help="cuadros seguidos con el mismo id para que un track cuente como valido")
+    ap.add_argument("--compare-objects", action="store_true", help="con --objects bag: mide el error de la camara contra los tracks")
     a = ap.parse_args()
     if os.name == "nt":
         os.system("")   # activa los colores ANSI en la consola de Windows

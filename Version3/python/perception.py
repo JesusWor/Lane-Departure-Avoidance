@@ -92,19 +92,35 @@ class SimpleTracker:
     Un track solo es `valid` tras `min_hits` observaciones: antes no hay velocidad confiable
     y el automata debe responder FALSE (regla conservadora del documento)."""
 
-    def __init__(self, gate_m=4.0, alpha=0.4, min_hits=4, max_miss=5):
+    def __init__(self, gate_m=4.0, alpha=0.4, min_hits=4, max_miss=5, memory_s=0.0, blind_x=8.0, mem_x_min=-12.0):
         self.tracks = {}
         self.next_id = 1
         self.gate, self.alpha, self.min_hits, self.max_miss = gate_m, alpha, min_hits, max_miss
+        # Memoria del punto ciego: la camara frontal NO ve lo que va al costado ni lo que tapa el cofre. Un auto que ya
+        # estuvo confirmado y desaparece donde ya no se puede ver (x_pred <= blind_x) sigue en la lista, extrapolado con su
+        # velocidad relativa, hasta memory_s segundos o hasta quedar mas atras de mem_x_min. 0 = apagada (comportamiento original).
+        self.memory_s, self.blind_x, self.mem_x_min = memory_s, blind_x, mem_x_min
+
+    @staticmethod
+    def _pred_x(tr, t):
+        return tr["x"] + (tr["vx"] * max(0.0, t - tr["t"]) if tr["hits"] >= 2 else 0.0)
+
+    def _coasting(self, tr, t):
+        """True si el track confirmado debe seguir en la lista aunque la camara ya no lo vea."""
+        if self.memory_s <= 0 or tr["hits"] < self.min_hits or tr["miss"] == 0:
+            return False
+        xp = self._pred_x(tr, t)
+        return (t - tr["t"]) <= self.memory_s and self.mem_x_min <= xp <= self.blind_x
 
     def update(self, dets: List[dict], t: float) -> List[dict]:
         """dets: dict(x_m, y_m, conf). Devuelve objetos para el mensaje."""
         used = set()
         for tid, tr in self.tracks.items():
             best, bd = None, self.gate
+            xp = self._pred_x(tr, t)                       # asociacion contra la posicion PREDICHA (sirve tras un hueco)
             for i, d in enumerate(dets):
                 if i in used: continue
-                dist = math.hypot(d["x_m"] - tr["x"], d["y_m"] - tr["y"])
+                dist = math.hypot(d["x_m"] - xp, d["y_m"] - tr["y"])
                 if dist < bd: best, bd = i, dist
             if best is None:
                 tr["miss"] += 1
@@ -119,20 +135,28 @@ class SimpleTracker:
             if i not in used:
                 self.tracks[self.next_id] = dict(x=d["x_m"], y=d["y_m"], t=t, vx=0.0, hits=1, miss=0, conf=d["conf"])
                 self.next_id += 1
-        self.tracks = {k: v for k, v in self.tracks.items() if v["miss"] <= self.max_miss}
-        return [dict(id=k, x_m=v["x"], y_m=v["y"], vx_rel_mps=v["vx"], length_m=4.5,
-                     valid=v["hits"] >= self.min_hits, conf=v["conf"], source="camera")
-                for k, v in self.tracks.items() if v["miss"] == 0]
+        self.tracks = {k: v for k, v in self.tracks.items() if v["miss"] <= self.max_miss or self._coasting(v, t)}
+        out = [dict(id=k, x_m=v["x"], y_m=v["y"], vx_rel_mps=v["vx"], length_m=4.5,
+                    valid=v["hits"] >= self.min_hits, conf=v["conf"], source="camera")
+               for k, v in self.tracks.items() if v["miss"] == 0]
+        for k, v in self.tracks.items():                    # fuera de la vista (al costado / bajo el cofre): memoria
+            if self._coasting(v, t):
+                age = t - v["t"]
+                out.append(dict(id=k, x_m=self._pred_x(v, t), y_m=v["y"], vx_rel_mps=v["vx"], length_m=4.5, valid=True,
+                                conf=float(v["conf"] * math.exp(-age / 2.0)), source="camera-memory"))
+        return out
 
 
-def boxes_to_positions(boxes, cam: CameraModel) -> List[dict]:
-    """boxes: [(x1,y1,x2,y2,conf)] en pixeles de `cam`. Distancia por base del bbox (LDA-32)."""
+def boxes_to_positions(boxes, cam: CameraModel, cam_x=0.0, cam_y=0.0, obj_len=0.0) -> List[dict]:
+    """boxes: [(x1,y1,x2,y2,conf)] en pixeles de `cam`. Distancia por base del bbox (LDA-32).
+    La base del bbox es la TRASERA del auto: obj_len/2 la lleva a su centro; cam_x / cam_y (m) llevan la camara al centro del
+    ego (cam_x = camara adelante del centro, cam_y = camara a la izquierda del eje). Con 0, 0, 0 es el comportamiento original."""
     out = []
     for x1, y1, x2, y2, conf in boxes:
         d = cam.ground_distance(y2)
         if d is None or d > 120: continue
         u = (x1 + x2) / 2.0
-        out.append(dict(x_m=d, y_m=-(u - cam.cx) * d / cam.f, conf=float(conf)))  # y izquierda +
+        out.append(dict(x_m=d + obj_len / 2.0 + cam_x, y_m=-(u - cam.cx) * d / cam.f + cam_y, conf=float(conf)))  # y izquierda +
     return out
 
 

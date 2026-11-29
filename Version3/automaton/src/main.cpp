@@ -35,7 +35,21 @@ int main(int argc, char** argv) {
         else if (a == "--ff") p.ff_gain = std::stod(next());
         else if (a == "--min-dist") p.min_safe_distance = std::stod(next());
         else if (a == "--min-ttc") p.min_safe_ttc = std::stod(next());
+        else if (a == "--headway") p.headway_s = std::stod(next());
+        else if (a == "--lc-confirm") p.lc_confirm_frames = std::stoi(next());
+        else if (a == "--side-front") p.side_zone_front = std::stod(next());
+        else if (a == "--side-rear") p.side_zone_rear = std::stod(next());
+        else if (a == "--lc-duration") p.lc_duration_s = std::stod(next());
+        else if (a == "--steer-margin") p.steer_margin = std::stod(next());
+        else if (a == "--max-lat-accel") p.max_lat_accel = std::stod(next());
+        else if (a == "--min-lc-speed") p.min_lc_speed = std::stod(next());
+        else if (a == "--oncoming-speed") p.oncoming_speed = std::stod(next());
+        else if (a == "--max-obj-age-ms") p.max_objects_age_s = std::stod(next()) * 1e-3;
+        else if (a == "--no-lane-geom") p.use_lane_geometry = false;
         else if (a == "--assist-only") p.assist_only = true;
+        else if (a == "--recover-ey") p.recover_ey = std::stod(next());
+        else if (a == "--lane-margin") p.lane_safety_margin = std::stod(next());
+        else if (a == "--max-heading-deg") p.max_heading_error = std::stod(next()) * lda::kPi / 180.0;
         else if (a == "-v") verbose = true;
         else { std::cerr << "arg desconocido: " << a << "\n"; return 1; }
     }

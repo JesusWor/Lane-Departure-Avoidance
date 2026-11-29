@@ -45,9 +45,13 @@ class Link:
         return None  # timeout: el automata no respondio
 
 
-def make_msg(frame_id, lane, objects, request="NONE", ego_speed=None, lane_obs=None, t_s=None):
+def make_msg(frame_id, lane, objects, request="NONE", ego_speed=None, lane_obs=None, t_s=None,
+             objects_valid=None, objects_age_s=None):
     """lane: dict(valid, lateral_error_m, heading_error_rad, curvature_1pm, lane_width_m, confidence)
-    objects: lista de dict(id, x_m, y_m, vx_rel_mps, length_m, valid, conf, source)
+    objects: lista de dict(id, x_m, y_m, vx_rel_mps, length_m, [width_m], valid, conf, source)
+    objects_valid: False = NO hay fuente de objetos (p. ej. modo classic o detector caido). El automata responde
+        cambio de carril = FALSE: una lista vacia sin fuente NO significa "carril libre". None = no se envia (= True).
+    objects_age_s: edad (s) de los objetos respecto al cuadro; el automata rechaza si supera --max-obj-age-ms.
     Convencion: x adelante, y IZQUIERDA +, angulos CCW +.
     """
     msg = {
@@ -61,6 +65,10 @@ def make_msg(frame_id, lane, objects, request="NONE", ego_speed=None, lane_obs=N
     # Opcionales (activan la fusion de carril en el automata C++):
     #   lane_obs = {"left": {c, m, n, rms} | None, "right": ...}  observaciones por linea (ver lane_obs.py)
     #   t_s      = tiempo del sensor/simulacion en segundos (el 'hold' del carril se mide con este reloj)
+    if objects_valid is not None:
+        msg["objects_valid"] = bool(objects_valid)
+    if objects_age_s is not None:
+        msg["objects_age_s"] = float(objects_age_s)
     if lane_obs is not None:
         msg["lane_obs"] = lane_obs
     if t_s is not None:

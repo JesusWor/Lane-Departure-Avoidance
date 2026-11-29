@@ -17,12 +17,13 @@ CARLA ─► run_carla.py ─ percepción (gt | YOLOPv2) ──PUB :5555──�
 ```bash
 sudo apt install cmake libzmq3-dev cppzmq-dev nlohmann-json3-dev
 cd automaton && cmake -B build && cmake --build build -j
-./build/test_logic                       # 25 pruebas de la logica (seccion 26 del documento)
+./build/test_logic                       # logica: carril, FSM, validador de cambio de carril (46 pruebas)
+./build/test_codec                       # contrato JSON percepcion -> automata (11 pruebas)
 
 # lazo cerrado con un modelo cinematico falso:
 cd ../python && pip install -r requirements.txt
 ../automaton/build/lda_automaton -v --ff 0 &
-python mock_sim.py --scenario free       # free | blocked | rear | stale
+python mock_sim.py --scenario free       # free | blocked | rear | stale | noobj  (arranca un automata NUEVO por escenario)
 ```
 
 ## Correr en CARLA (0.9.13+)
@@ -58,15 +59,45 @@ Percepción → automata (`:5555`):
  "objects": [{"id": 1, "x_m": 25.0, "y_m": 3.5, "vx_rel_mps": -2.0, "length_m": 4.5,
               "valid": true, "conf": 0.9, "source": "camera"}]}
 ```
+Campos opcionales (si faltan, el automata se comporta como antes):
+* `objects_valid` (bool): `false` = **no hay fuente de objetos** (detector caido, modo `classic`). Una lista vacia sin fuente
+  NO significa "carril libre": el cambio de carril da FALSE.
+* `objects_age_s` (s): edad de la lista de objetos; si supera `--max-obj-age-ms` (500) => FALSE.
+* por objeto `width_m` (1.9 por defecto): el objeto "invade" el carril objetivo si su CUERPO se traslapa con la banda del carril.
 Automata → puente (`:5556`): `{ts_ns, frame_id (eco), state, steer_rad, departing, fresh, lane_change_asked, lane_change_ok, reason}`.
 
 `request` simula a la capa superior que pide el cambio. Un objeto `valid:false` en el carril objetivo ⇒ FALSE.
+
+## Validación del cambio de carril con la lista de objetos del carro (bag Fantástico)
+
+El validador (`lane_change.hpp`) ahora: ubica el carril objetivo con `e_y`, `e_psi` y curvatura (no como recta fija en ±ancho);
+usa el ancho del objeto; exige `max(--min-dist, --headway × v_ego)` de hueco (1 s por defecto, solo si la velocidad es valida);
+rechaza valores no finitos; y con `--lc-confirm N` pide N cuadros seguidos de TRUE (el FALSE es inmediato).
+
+```bash
+# 1) verifica TUS datos antes de confiar en nada (topics, campos, marco)
+python python/fantastico_objects.py inspect   <recording>/bag_light/<split>.mcap
+# 2) decide con datos si la velocidad del track es absoluta/relativa y en que marco esta
+python python/fantastico_objects.py check-vel <recording>/bag_light/<split>.mcap
+# 3) correr el pipeline con los tracks del carro (LiDAR) en vez de los de la camara
+python python/run_clips.py <recording>/bag_light --objects bag --request LEFT --request-at 10 --lc-confirm 3 \
+       --mode yolop --twist-frame object --vel-mode absolute --ego-center-x 0 --show
+#    --compare-objects : con --mode yolop mide el error de la camara (YOLOP+SimpleTracker) contra los tracks LiDAR
+```
+Los objetos se sincronizan por `header.stamp` (tolerancia 60 ms); si no hay tracks a esa distancia, `objects_valid=false` y el
+cambio de carril da FALSE. `--ego-center-x`: `base_footprint` suele estar en el eje trasero y el validador espera `x` respecto
+al **centro** del auto; ponlo con el valor de `/tf_static`.
+
+Pruebas sin el carro: `python python/test_fantastico_objects.py` (conversion, hits, sincronizacion) y
+`python python/test_bag_pipeline.py` (bag sintetico -> run_clips -> automata, 5 escenarios).
 
 ## Qué está verificado y qué no
 
 | Parte | Estado |
 |---|---|
-| Lógica C++ (25 pruebas), FSM, watchdog | **Probado** aquí |
+| Lógica C++ (46 pruebas), codec JSON (11), FSM, watchdog, validador nuevo | **Probado** aquí |
+| `fantastico_objects.py` + `--objects bag` con un **bag sintético** (campos de Autoware reconstruidos) | **Probado** aquí (tubería completa) |
+| `fantastico_objects.py` contra el bag REAL del carro (campos, marco, velocidad, `--ego-center-x`) | **Sin probar**: corre `inspect` y `check-vel` |
 | Lazo cerrado C++↔Python por ZeroMQ (4 escenarios, mock cinemático) | **Probado** aquí |
 | `lane_from_mask` (signos, ancho, e_y, e_psi) con máscara sintética de verdad conocida | **Probado** aquí (error < 0.03 m en casos normales; subestima heading a ≥0.1 rad) |
 | `run_carla.py` | Solo sintaxis; **no se pudo correr contra un servidor CARLA aquí** |

@@ -35,5 +35,10 @@ target_link_libraries(lda_automaton PRIVATE cppzmq nlohmann_json::nlohmann_json)
 
 add_executable(test_logic tests/test_logic.cpp)
 target_include_directories(test_logic PRIVATE include)
+add_executable(test_codec tests/test_codec.cpp)
+target_include_directories(test_codec PRIVATE include)
+target_link_libraries(test_codec PRIVATE nlohmann_json::nlohmann_json)
+
 enable_testing()
 add_test(NAME logic COMMAND test_logic)
+add_test(NAME codec COMMAND test_codec)

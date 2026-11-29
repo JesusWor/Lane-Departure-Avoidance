@@ -1,7 +1,7 @@
 """Prueba de lazo cerrado SIN CARLA: modelo de bicicleta cinematico + automata C++ por ZeroMQ.
 
 Uso:  (terminal 1) ./build/lda_automaton -v
-      (terminal 2) python mock_sim.py [--scenario free|blocked|rear|stale]
+      (terminal 2) python mock_sim.py [--scenario free|blocked|rear|stale|noobj]
 Devuelve codigo 0 si el comportamiento es el esperado.
 """
 import argparse
@@ -24,8 +24,9 @@ def run(scenario, duration=14.0):
         "blocked": [dict(id=1, x=30.0, y=LANE_W, v=8.0)],      # delante, mas lento: TTC/distancia malos
         "rear":    [dict(id=1, x=-15.0, y=LANE_W, v=22.0)],    # detras, mas rapido
         "stale":   [],
+        "noobj":   [],                                          # sin fuente de objetos: NO es "carril libre"
     }[scenario]
-    expected_ok = scenario == "free"
+    expected_ok = scenario in ("free", "stale")      # stale: la 1a respuesta (t~1 s) es previa a la caida
 
     frame, t = 0, 0.0
     saw_correcting = saw_degraded = False
@@ -43,7 +44,8 @@ def run(scenario, duration=14.0):
                     lane_width_m=LANE_W, confidence=1.0)
         silent = (scenario == "stale" and 9.0 <= t < 10.0)   # la percepcion "se cae" 1 s
         if not silent:
-            link.publish(make_msg(frame, lane, obs, request="LEFT" if t > 1.0 else "NONE", ego_speed=v))
+            link.publish(make_msg(frame, lane, obs, request="LEFT" if t > 1.0 else "NONE", ego_speed=v,
+                                    objects_valid=False if scenario == "noobj" else None))
             t0 = time.monotonic()
             cmd = link.wait_cmd(frame, 0.2)
             max_late = max(max_late, time.monotonic() - t0)
@@ -89,5 +91,5 @@ def run(scenario, duration=14.0):
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("--scenario", default="free", choices=["free", "blocked", "rear", "stale"])
+    ap.add_argument("--scenario", default="free", choices=["free", "blocked", "rear", "stale", "noobj"])
     sys.exit(run(ap.parse_args().scenario))
