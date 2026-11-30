@@ -13,3 +13,8 @@ Version1/YOLOPv2/
 Version1/CarND-LaneLines-P1
 Version1/animation_raw.mp4
 
+out/
+bags/
+Version3/
+YOLOPv2
+automaton/build
